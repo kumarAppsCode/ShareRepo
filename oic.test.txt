@@ -1,0 +1,22 @@
+SET SERVEROUTPUT ON
+DECLARE
+    lv_token VARCHAR2(32767) := '<paste Bruno access token>';
+    lv_req   UTL_HTTP.REQ;
+    lv_resp  UTL_HTTP.RESP;
+    lv_name  VARCHAR2(256);
+    lv_value VARCHAR2(32767);
+BEGIN
+    lv_req := UTL_HTTP.BEGIN_REQUEST('https://&&&&.com/ic/api/integration/v2/flows/rest/project/CIF/ATT_ATP_GET_JOBS/1.0/getATPJobs', 'GET', 'HTTP/1.1');
+    UTL_HTTP.SET_HEADER(lv_req, 'Authorization', 'Bearer ' || lv_token);
+    UTL_HTTP.SET_HEADER(lv_req, 'User-Agent', 'Mozilla/5.0');
+    lv_resp := UTL_HTTP.GET_RESPONSE(lv_req);
+
+    DBMS_OUTPUT.PUT_LINE('HTTP ' || lv_resp.status_code);
+    FOR i IN 1 .. UTL_HTTP.GET_HEADER_COUNT(lv_resp) LOOP
+        UTL_HTTP.GET_HEADER(lv_resp, i, lv_name, lv_value);
+        DBMS_OUTPUT.PUT_LINE(lv_name || ': ' || SUBSTR(lv_value, 1, 500));
+    END LOOP;
+
+    UTL_HTTP.END_RESPONSE(lv_resp);
+END;
+/
