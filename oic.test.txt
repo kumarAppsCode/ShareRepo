@@ -17,6 +17,13 @@ BEGIN
         DBMS_OUTPUT.PUT_LINE(lv_name || ': ' || SUBSTR(lv_value, 1, 500));
     END LOOP;
 
+    BEGIN
+        UTL_HTTP.READ_TEXT(lv_resp, lv_value, 2000);
+        DBMS_OUTPUT.PUT_LINE(lv_value);
+    EXCEPTION
+        WHEN UTL_HTTP.END_OF_BODY THEN NULL;
+    END;
+
     UTL_HTTP.END_RESPONSE(lv_resp);
 END;
 /
