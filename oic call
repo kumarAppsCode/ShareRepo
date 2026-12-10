@@ -1,0 +1,239 @@
+CREATE OR REPLACE PACKAGE ATT_OIC_PKG AS
+
+    PROCEDURE get_atp_jobs (
+        p_result_cursor OUT SYS_REFCURSOR,
+        p_status_code   OUT NUMBER,
+        p_err_code      OUT VARCHAR2,
+        p_err_msg       OUT VARCHAR2
+    );
+
+END ATT_OIC_PKG;
+/
+
+CREATE OR REPLACE PACKAGE BODY ATT_OIC_PKG AS
+
+    -- ========================================================================
+    -- CONSTANTS
+    -- ========================================================================
+    c_client_id     CONSTANT VARCHAR2(100)  := '***5';
+    c_client_secret CONSTANT VARCHAR2(100)  := 'idcs***';
+    c_scope         CONSTANT VARCHAR2(500)  := 'https://*****:443urn:opc:resource:consumer::all';
+    c_token_url     CONSTANT VARCHAR2(500)  := 'https://*****:443/oauth2/v1/token';
+    c_base_url      CONSTANT VARCHAR2(500)  := 'https://**oic.com/ic/api/integration/v2/flows/rest/project/CIF';
+
+    -- Add one URL per new endpoint
+    c_get_jobs_url  CONSTANT VARCHAR2(1000) := c_base_url || '/ATT_ATP_GET_JOBS/1.0/getATPJobs';
+
+    c_success       CONSTANT VARCHAR2(1) := 'S';
+    c_error         CONSTANT VARCHAR2(1) := 'E';
+
+    -- Token cache (per database session)
+    g_token         VARCHAR2(32767);
+    g_token_expiry  DATE;
+
+    -- Response behind the open cursor
+    g_jobs_json     CLOB;
+
+    -- ========================================================================
+    -- PRIVATE: common HTTP request
+    -- ========================================================================
+    PROCEDURE http_request (
+        p_method       IN  VARCHAR2,
+        p_url          IN  VARCHAR2,
+        p_auth_header  IN  VARCHAR2,
+        p_content_type IN  VARCHAR2,
+        p_body         IN  CLOB,
+        p_status_code  OUT NUMBER,
+        p_response     OUT NOCOPY CLOB
+    ) IS
+        lv_req    UTL_HTTP.REQ;
+        lv_resp   UTL_HTTP.RESP;
+        lv_buffer VARCHAR2(32767);
+        lv_offset PLS_INTEGER := 1;
+        lv_open   VARCHAR2(4) := 'NONE';
+    BEGIN
+        DBMS_LOB.CREATETEMPORARY(p_response, TRUE);
+        UTL_HTTP.SET_TRANSFER_TIMEOUT(120);
+
+        lv_req  := UTL_HTTP.BEGIN_REQUEST(p_url, p_method, 'HTTP/1.1');
+        lv_open := 'REQ';
+        UTL_HTTP.SET_HEADER(lv_req, 'Authorization', p_auth_header);
+        UTL_HTTP.SET_HEADER(lv_req, 'Accept', 'application/json');
+
+        IF p_body IS NOT NULL THEN
+            UTL_HTTP.SET_HEADER(lv_req, 'Content-Type', p_content_type);
+            UTL_HTTP.SET_HEADER(lv_req, 'Transfer-Encoding', 'chunked');
+            UTL_HTTP.SET_BODY_CHARSET(lv_req, 'UTF-8');
+
+            WHILE lv_offset <= DBMS_LOB.GETLENGTH(p_body) LOOP
+                lv_buffer := DBMS_LOB.SUBSTR(p_body, 8000, lv_offset);
+                UTL_HTTP.WRITE_TEXT(lv_req, lv_buffer);
+                lv_offset := lv_offset + 8000;
+            END LOOP;
+        END IF;
+
+        lv_resp := UTL_HTTP.GET_RESPONSE(lv_req);
+        lv_open := 'RESP';
+        p_status_code := lv_resp.status_code;
+        UTL_HTTP.SET_BODY_CHARSET(lv_resp, 'UTF-8');
+
+        BEGIN
+            LOOP
+                UTL_HTTP.READ_TEXT(lv_resp, lv_buffer, 8000);
+                DBMS_LOB.WRITEAPPEND(p_response, LENGTH(lv_buffer), lv_buffer);
+            END LOOP;
+        EXCEPTION
+            WHEN UTL_HTTP.END_OF_BODY THEN
+                NULL;
+        END;
+
+        UTL_HTTP.END_RESPONSE(lv_resp);
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF lv_open = 'RESP' THEN
+                UTL_HTTP.END_RESPONSE(lv_resp);
+            ELSIF lv_open = 'REQ' THEN
+                UTL_HTTP.END_REQUEST(lv_req);
+            END IF;
+            RAISE;
+    END http_request;
+
+    -- ========================================================================
+    -- PRIVATE: OAuth token (client credentials)
+    -- ========================================================================
+    FUNCTION get_token RETURN VARCHAR2 IS
+        lv_status   NUMBER;
+        lv_response CLOB;
+        lv_json     JSON_OBJECT_T;
+        lv_auth     VARCHAR2(1000);
+    BEGIN
+        IF g_token IS NOT NULL AND SYSDATE < g_token_expiry THEN
+            RETURN g_token;
+        END IF;
+
+        lv_auth := 'Basic ' || REPLACE(REPLACE(
+                       UTL_RAW.CAST_TO_VARCHAR2(UTL_ENCODE.BASE64_ENCODE(
+                           UTL_RAW.CAST_TO_RAW(c_client_id || ':' || c_client_secret))),
+                       CHR(13)), CHR(10));
+
+        http_request(
+            p_method       => 'POST',
+            p_url          => c_token_url,
+            p_auth_header  => lv_auth,
+            p_content_type => 'application/x-www-form-urlencoded',
+            p_body         => 'grant_type=client_credentials&scope=' || UTL_URL.ESCAPE(c_scope, TRUE),
+            p_status_code  => lv_status,
+            p_response     => lv_response
+        );
+
+        IF lv_status <> 200 THEN
+            RAISE_APPLICATION_ERROR(-20001,
+                'Token request failed HTTP ' || lv_status || ': ' || DBMS_LOB.SUBSTR(lv_response, 500, 1));
+        END IF;
+
+        lv_json := JSON_OBJECT_T.PARSE(lv_response);
+        g_token := lv_json.get_String('access_token');
+
+        IF g_token IS NULL THEN
+            RAISE_APPLICATION_ERROR(-20002, 'No access_token in token response');
+        END IF;
+
+        -- Renew 60 seconds before expiry
+        g_token_expiry := SYSDATE + (NVL(lv_json.get_Number('expires_in'), 3600) - 60) / 86400;
+
+        RETURN g_token;
+    END get_token;
+
+    -- ========================================================================
+    -- PRIVATE: call an OIC REST endpoint (reuse for all new procedures)
+    -- ========================================================================
+    PROCEDURE call_oic (
+        p_method      IN  VARCHAR2,
+        p_url         IN  VARCHAR2,
+        p_body        IN  CLOB DEFAULT NULL,
+        p_status_code OUT NUMBER,
+        p_response    OUT NOCOPY CLOB
+    ) IS
+    BEGIN
+        http_request(p_method, p_url, 'Bearer ' || get_token, 'application/json',
+                     p_body, p_status_code, p_response);
+
+        -- Token rejected: fetch a new one and retry once
+        IF p_status_code = 401 THEN
+            g_token := NULL;
+            http_request(p_method, p_url, 'Bearer ' || get_token, 'application/json',
+                         p_body, p_status_code, p_response);
+        END IF;
+    END call_oic;
+
+    -- ========================================================================
+    -- PUBLIC: get_atp_jobs
+    -- ========================================================================
+    PROCEDURE get_atp_jobs (
+        p_result_cursor OUT SYS_REFCURSOR,
+        p_status_code   OUT NUMBER,
+        p_err_code      OUT VARCHAR2,
+        p_err_msg       OUT VARCHAR2
+    ) IS
+    BEGIN
+        p_status_code := 0;
+        p_err_code    := c_success;
+
+        call_oic(
+            p_method      => 'GET',
+            p_url         => c_get_jobs_url,
+            p_status_code => p_status_code,
+            p_response    => g_jobs_json
+        );
+
+        IF p_status_code BETWEEN 200 AND 299 THEN
+            OPEN p_result_cursor FOR
+                SELECT jt.job_name
+                  FROM JSON_TABLE(g_jobs_json, '$[*]'
+                           COLUMNS (job_name VARCHAR2(200) PATH '$.JobName')) jt;
+            p_err_msg := 'Success';
+        ELSE
+            p_err_code := c_error;
+            p_err_msg  := 'OIC failed HTTP ' || p_status_code || ': ' || DBMS_LOB.SUBSTR(g_jobs_json, 500, 1);
+            OPEN p_result_cursor FOR SELECT CAST(NULL AS VARCHAR2(200)) job_name FROM DUAL WHERE 1 = 0;
+        END IF;
+    EXCEPTION
+        WHEN OTHERS THEN
+            p_err_code := c_error;
+            p_err_msg  := 'Error in get_atp_jobs: ' || SQLERRM;
+            OPEN p_result_cursor FOR SELECT CAST(NULL AS VARCHAR2(200)) job_name FROM DUAL WHERE 1 = 0;
+    END get_atp_jobs;
+
+END ATT_OIC_PKG;
+/
+
+-- ============================================================================
+-- TEST CALL
+-- ============================================================================
+SET SERVEROUTPUT ON
+
+DECLARE
+    lv_cursor      SYS_REFCURSOR;
+    lv_status_code NUMBER;
+    lv_err_code    VARCHAR2(1);
+    lv_err_msg     VARCHAR2(4000);
+    lv_job_name    VARCHAR2(200);
+BEGIN
+    ATT_OIC_PKG.get_atp_jobs(
+        p_result_cursor => lv_cursor,
+        p_status_code   => lv_status_code,
+        p_err_code      => lv_err_code,
+        p_err_msg       => lv_err_msg
+    );
+
+    DBMS_OUTPUT.PUT_LINE(lv_err_code || ' | HTTP ' || lv_status_code || ' | ' || lv_err_msg);
+
+    LOOP
+        FETCH lv_cursor INTO lv_job_name;
+        EXIT WHEN lv_cursor%NOTFOUND;
+        DBMS_OUTPUT.PUT_LINE(lv_job_name);
+    END LOOP;
+
+    CLOSE lv_cursor;
+END;
+/
