@@ -3,3 +3,7 @@ curl --location 'https://****defc7a7beb01469bb40ce8fa4ee95878.identity.oracleclo
 --header 'Authorization: Basic MDJhYWJiYzQzMmU4NGQyZGEwZmI5NTZiZTIxZmNkOWI6aWRjc2NzLTRkNWFlYWU0LTRhZjctNGEyMi05OWQzLTU5NWU2Mjc2MTFlOQ==' \
 --data-urlencode 'grant_type=client_credentials' \
 --data-urlencode 'scope=urn:opc:idm:__myscopes__'	
+
+
+curl --location 'https://***-***.identity.oraclecloud.com/admin/v1/Users/' \
+--header 'Authorization: Bearer -bF27Qw'
