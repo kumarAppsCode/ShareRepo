@@ -15,11 +15,6 @@ CREATE OR REPLACE PACKAGE BODY ATT_OIC_PKG AS
     -- ========================================================================
     -- CONSTANTS
     -- ========================================================================
-    c_client_id     CONSTANT VARCHAR2(100)  := '***5';
-    c_client_secret CONSTANT VARCHAR2(100)  := 'idcs***';
-    c_scope         CONSTANT VARCHAR2(500)  := 'https://*****:443urn:opc:resource:consumer::all';
-    c_token_url     CONSTANT VARCHAR2(500)  := 'https://*****:443/oauth2/v1/token';
-    c_base_url      CONSTANT VARCHAR2(500)  := 'https://**oic.com/ic/api/integration/v2/flows/rest/project/CIF';
 
     -- Add one URL per new endpoint
     c_get_jobs_url  CONSTANT VARCHAR2(1000) := c_base_url || '/ATT_ATP_GET_JOBS/1.0/getATPJobs';
@@ -50,7 +45,8 @@ CREATE OR REPLACE PACKAGE BODY ATT_OIC_PKG AS
         lv_resp   UTL_HTTP.RESP;
         lv_buffer VARCHAR2(32767);
         lv_offset PLS_INTEGER := 1;
-        lv_open   VARCHAR2(4) := 'NONE';
+        lv_length PLS_INTEGER := 0;
+        lv_open  VARCHAR2(4) := 'NONE';
     BEGIN
         DBMS_LOB.CREATETEMPORARY(p_response, TRUE);
         UTL_HTTP.SET_TRANSFER_TIMEOUT(120);
@@ -59,11 +55,20 @@ CREATE OR REPLACE PACKAGE BODY ATT_OIC_PKG AS
         lv_open := 'REQ';
         UTL_HTTP.SET_HEADER(lv_req, 'Authorization', p_auth_header);
         UTL_HTTP.SET_HEADER(lv_req, 'Accept', 'application/json');
+        UTL_HTTP.SET_HEADER(lv_req, 'User-Agent', 'Mozilla/5.0');
 
         IF p_body IS NOT NULL THEN
             UTL_HTTP.SET_HEADER(lv_req, 'Content-Type', p_content_type);
-            UTL_HTTP.SET_HEADER(lv_req, 'Transfer-Encoding', 'chunked');
             UTL_HTTP.SET_BODY_CHARSET(lv_req, 'UTF-8');
+
+            -- Content-Length in bytes
+            WHILE lv_offset <= DBMS_LOB.GETLENGTH(p_body) LOOP
+                lv_buffer := DBMS_LOB.SUBSTR(p_body, 8000, lv_offset);
+                lv_length := lv_length + LENGTHB(CONVERT(lv_buffer, 'AL32UTF8'));
+                lv_offset := lv_offset + 8000;
+            END LOOP;
+            UTL_HTTP.SET_HEADER(lv_req, 'Content-Length', lv_length);
+            lv_offset := 1;
 
             WHILE lv_offset <= DBMS_LOB.GETLENGTH(p_body) LOOP
                 lv_buffer := DBMS_LOB.SUBSTR(p_body, 8000, lv_offset);
